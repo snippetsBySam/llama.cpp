@@ -9,6 +9,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "mmq-moe.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -218,9 +219,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     // ggml_cuda_mul_mat_id does, since MMF can not read a BF16 src1
     const bool mul_mat_id_rule = is_mul_mat_id && src1->type == GGML_TYPE_BF16;
     use_mul_mat_vec_f = use_mul_mat_vec_f &&
-        ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, mul_mat_id_rule);
+        ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne11, mul_mat_id_rule);
 
-    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1->type, dst->type, cc, warp_size, ne11, mul_mat_id_rule)) {
+    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1, dst->type, cc, warp_size, ne11, mul_mat_id_rule)) {
         return false;
     }
 
@@ -390,6 +391,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
         return false;
+    }
+
+    if (is_id && ggml_cuda_should_use_mmq_moe(x_up, gate->src[0], y, up->src[2], device)) {
+        return true;
     }
 
     // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
