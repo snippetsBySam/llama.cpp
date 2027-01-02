@@ -284,7 +284,7 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 #define VK_LOG_DEBUG(msg) ((void) 0)
 #endif // GGML_VULKAN_DEBUG
 
-#define MAX_PARAMETER_COUNT 12
+#define MAX_PARAMETER_COUNT 15
 
 // binding of the IQ1/IQ2/IQ3 grid tables (see vk_iq_grids), after the regular parameters.
 // It is written once per descriptor set and never changes.
@@ -293,7 +293,9 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 // bindings in the descriptor set layout shared by all pipelines
 #define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
 
-#define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
+// multi_add.comp has fewer bindings, because it has push constants for each of them
+#define MAX_MULTI_ADD_PARAMETERS 12
+#define MAX_FUSED_ADDS (MAX_MULTI_ADD_PARAMETERS - 3)
 
 #define GGML_VK_GDN_CM_V 64u
 #define GGML_VK_GDN_CM2_V 32u
@@ -538,11 +540,11 @@ struct vk_fa_pipeline_state {
     ggml_type k_type;
     ggml_type v_type;
     uint32_t bias_bins;
-    uint32_t gqa_tok;
+    uint32_t gqa_tok, gqa_ratio;
 
     bool operator<(const vk_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok) <
-               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins, b.gqa_tok);
+        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok, gqa_ratio) <
+               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins, b.gqa_tok, b.gqa_ratio);
     }
 };
 
@@ -630,6 +632,7 @@ static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
 // small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
 static constexpr int64_t mul_mat_small_k_max_k = 8;
+static constexpr int64_t mul_mat_small_k_vec4_max_k = 16;
 static constexpr int64_t mul_mat_small_k_max_m = 16;
 // GCN is faster on the mat-vec and matmul paths for more than 8 rows of A
 static constexpr int64_t mul_mat_small_k_max_m_gcn = 8;
@@ -1033,8 +1036,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_roll_f32;
     vk_pipeline pipeline_repeat_i32, pipeline_repeat_back_f32;
     vk_pipeline pipeline_repeat_i16;
-    vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_8, pipeline_cpy_f8_e4m3_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
-    vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_8, pipeline_contig_cpy_f8_e4m3_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
+    vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_8, pipeline_cpy_f8_e4m3_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32, pipeline_cpy_64;
+    vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_8, pipeline_contig_cpy_f8_e4m3_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32, pipeline_contig_cpy_64;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_quant_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_transpose_16, pipeline_cpy_transpose_32;
@@ -1095,11 +1098,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+    vk_pipeline pipeline_sum_f32;
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_mat_vec_input_pipelines pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
+    vk_mat_vec_input_pipelines pipeline_mul_mat_small_k_vec4[GGML_TYPE_COUNT];
     // [n][src 0=fp32,1=fp16,2=bf16][dst 0=fp32,1=bf16]
     vk_pipeline pipeline_fwht[num_fwht_pipelines][3][2];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
